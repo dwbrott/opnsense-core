@@ -82,6 +82,7 @@
 /usr/local/etc/pkg/fingerprints/OPNsense/revoked/pkg.opnsense.org.20250710
 /usr/local/etc/pkg/fingerprints/OPNsense/trusted/pkg.opnsense.org.20260120
 /usr/local/etc/pkg/fingerprints/OPNsense/trusted/pkg.opnsense.org.20260608
+/usr/local/etc/pkg/fingerprints/OPNsense/trusted/opnsense.redh.com.20260727
 /usr/local/etc/rc
 /usr/local/etc/rc.bootup
 /usr/local/etc/rc.carp_service_status.d/.placeholder
@@ -2592,3 +2593,4 @@
 @shadow /usr/local/etc/pkg/repos/FreeBSD.conf.sample
 @shadow /usr/local/etc/pkg/repos/OPNsense-aux.conf.sample
 @shadow /usr/local/etc/pkg/repos/OPNsense.conf.sample
+@shadow /usr/local/etc/pkg/repos/RedH.conf.sample
