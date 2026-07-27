@@ -397,10 +397,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
             if ($restart_webgui) {
                 configd_run('webgui restart 3', true);
             }
+            configd_run('cmm restart', true);
         }
 
         $savemsg = get_std_save_message();
-
     }
 }
 
