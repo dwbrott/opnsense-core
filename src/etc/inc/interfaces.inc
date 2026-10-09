@@ -80,13 +80,19 @@ function does_interface_exist($interface, $flag = 'all')
     return !empty($interface) && in_array($interface, legacy_interface_listget($flag));
 }
 
+function _interfaces_loopback_configure($unused_but_required = null)
+{
+    legacy_interface_setaddress('lo0', '127.0.0.1/8', 4);
+    legacy_interface_setaddress('lo0', '::1/128', 6);
+    interfaces_vips_configure('lo0', null, false);
+    legacy_interface_flags('lo0', 'up');
+}
+
 function interfaces_loopback_configure($verbose = false)
 {
     service_log('Configuring loopback interface...', $verbose);
 
-    legacy_interface_setaddress('lo0', '127.0.0.1/8');
-    interfaces_vips_configure('lo0', null, false);
-    legacy_interface_flags('lo0', 'up');
+    _interfaces_loopback_configure();
 
     service_log("done.\n", $verbose);
 }
@@ -562,11 +568,9 @@ function _interfaces_gif_configure($gif)
  */
 function _interfaces_hardware($device, $intf_details = null)
 {
-    /* XXX this needs fixing, lots of devices are not capable */
     if (
-        strstr($device, 'vlan') || strpos($device, 'qinq') === 0 ||
-        strpos($device, 'lo') === 0 || strpos($device, 'vxlan') === 0 ||
-        strpos($device, 'ipsec') === 0 || strpos($device, '/') === 0
+        interfaces_vlan_match($device) || str_starts_with($device, 'lo') ||
+        str_starts_with($device, 'vxlan') || str_starts_with($device, 'ipsec')
     ) {
         /* skip checksumming  */
         return;
@@ -669,12 +673,25 @@ function interfaces_hardware($verbose = false)
     service_log("done.\n", $verbose);
 }
 
-function interfaces_configure($verbose = false)
+function interfaces_dependencies($plugins_devices = null)
 {
-    $interfaces = [];
+    $plugins_devices ??= plugins_devices();
+    $assigned = [];
     $devices = [];
 
-    foreach (plugins_devices() as $device) {
+    $fill_data = function ($ifcfg) use (&$assigned) {
+        $ret = ['uuid' => $ifcfg['uuid'], 'descr' => $ifcfg['descr']];
+
+        /* XXX consider recursive parent devices (capped to 5 iterations) */
+        $ret['devices'] = interface_parent_devices($ifcfg['if']);
+        $ret['devices'][] = $ifcfg['if'];
+
+        array_push($assigned, ...$ret['devices']);
+
+        return $ret;
+    };
+
+    foreach ($plugins_devices as $device) {
         if (empty($device['function']) || empty($device['names'])) {
             continue;
         }
@@ -690,90 +707,87 @@ function interfaces_configure($verbose = false)
      * make sure that the configuration flow is as clean as possible.
      * See individual notes in the queued handling below.
      */
+    $queues = [
+        'hardware' => [], /* hardware devices */
+        'software' => [], /* software devices */
+        'track6' => [], /* trackers without bridges */
+        'bridge' => [], /* bridges that may be trackers, but not dhcp6c interfaces */
+        'dhcp6c' => [], /* dhcp6c interfaces load last */
+        'unassigned' => [], /* unassigned devices load last for historic reasons */
+    ];
 
-    $hardware = []; /* hardware devices */
-    $virtual = []; /* software devices */
-    $track6 = []; /* trackers without bridges */
-    $bridge = []; /* bridges that may be trackers, but not dhcp6c interfaces */
-    $dhcp6c = []; /* dhcp6c interfaces load last */
+    $queues['software'][] = $fill_data(['descr' => '(loopback)', 'if' => 'lo0', 'uuid' => null]);
+    $devices['lo0'] = '_interfaces_loopback_configure';
 
-    foreach (legacy_config_get_interfaces(['enable' => true, 'virtual' => false]) as $if => $ifcfg) {
-        /* XXX use this to figure out when bridges can be configured */
-        $interfaces[$if] = $ifcfg['if'];
-
-        if (!empty($devices[$ifcfg['if']]) && !strstr($ifcfg['if'], 'bridge') && !strstr($ifcfg['if'], 'vlan') && !strstr($ifcfg['if'], 'qinq')) {
-            $virtual[$ifcfg['if']] = $if;
-            continue;
-        }
-
-        $is_track6 = !empty($ifcfg['ipaddrv6']) && in_array($ifcfg['ipaddrv6'], ['idassoc6', 'track6']);
-        if (!strstr($ifcfg['if'], 'bridge') && $is_track6) {
-            $track6[$ifcfg['if']] = $if;
-            continue;
-        }
-
-        $is_dhcp6c = !empty($ifcfg['ipaddrv6']) && ($ifcfg['ipaddrv6'] == 'dhcp6' || $ifcfg['ipaddrv6'] == 'slaac');
-        if (strstr($ifcfg['if'], 'bridge') && !$is_dhcp6c) {
-            $bridge[$ifcfg['if']] = $if;
+    foreach (legacy_config_get_interfaces(['enable' => true, 'virtual' => false]) as $ifcfg) {
+        $is_dhcp6c = ($ifcfg['ipaddrv6'] ?? 'none') == 'dhcp6';
+        /* XXX assigned bridges (with IP configuration) are going away in FreeBSD 16 */
+        if (!$is_dhcp6c && str_starts_with($ifcfg['if'], 'bridge')) {
+            $queues['bridge'][] = $fill_data($ifcfg);
             continue;
         } elseif ($is_dhcp6c) {
-            $dhcp6c[$ifcfg['if']] = $if;
+            $queues['dhcp6c'][] = $fill_data($ifcfg);
             continue;
         }
 
-        $hardware[$ifcfg['if']] = $if;
+        $is_track6 = in_array($ifcfg['ipaddrv6'] ?? 'none', ['idassoc6', 'track6']);
+        if ($is_track6) {
+            $queues['track6'][] = $fill_data($ifcfg);
+            continue;
+        }
+
+        /* check with plugged devices returned earlier */
+        if (!empty($devices[$ifcfg['if']])) {
+            $queues['software'][] = $fill_data($ifcfg);
+            continue;
+        }
+
+        $queues['hardware'][] = $fill_data($ifcfg);
     }
 
-    interfaces_loopback_configure($verbose);
+    /* XXX unassigned device ordering could be wrong in edge cases */
+    foreach (array_diff(array_keys($devices), $assigned) as $unassigned) {
+        $queues['unassigned'][] = $fill_data(['descr' => '(unassigned)', 'if' => $unassigned, 'uuid' => null]);
+    }
+
+    return ['devices' => $devices, 'queues' => $queues];
+}
+
+function interfaces_configure($verbose = false)
+{
+    $plugins_devices = plugins_devices();
+
+    $deps = interfaces_dependencies($plugins_devices);
+
+    /*
+     * The array points each pluggable device to its registration
+     * function.  It is used to (re-)configure the attached devices,
+     * but also to keep track of which devices have already been
+     * configured so that we do not tear them down again.
+     */
+    $devices = $deps['devices'];
+
     interfaces_lagg_configure($verbose);
 
-    /* run through priority lists */
-    foreach ([$hardware, $virtual, $track6, $bridge, $dhcp6c] as $list) {
-        foreach ($list as $device => $if) {
-            /* pre-op: configuring the underlying parents */
-            foreach (interface_parent_devices($device) as $parent) {
+    foreach ($deps['queues'] as $list) {
+        foreach ($list as $interface) {
+            foreach ($interface['devices'] as $parent) {
                 if (!empty($devices[$parent])) {
-                    log_msg("Device $parent required by $device, configuring now");
+                    log_msg("Device {$parent} required by {$interface['descr']}({$interface['uuid']}), configuring now");
                     call_user_func_array($devices[$parent], [$parent]);
                     unset($devices[$parent]);
                 }
             }
 
-            /* pre-op: configuring the underlying device */
-            if (!empty($devices[$device])) {
-                log_msg("Device $device required for $if, configuring now");
-                call_user_func_array($devices[$device], [$device]);
-                unset($devices[$device]);
-            }
-
-            /* post-op: removing associated devices and current interface */
-            foreach (interface_configure($verbose, $if, false, false, true) as $loaded) {
-                if (!empty($devices[$loaded])) {
-                    log_msg("Device $loaded loaded by $if, skipping now", LOG_INFO);
-                    unset($devices[$loaded]);
-                } else {
-                    log_msg("Device $loaded reloaded by $if, already skipped", LOG_INFO);
+            if (!empty($interface['uuid'])) {
+                foreach (interface_configure($verbose, $interface['uuid'], false, false, true, $plugins_devices) as $loaded) {
+                    if (!empty($devices[$loaded])) {
+                        log_msg("Device {$loaded} loaded by {$interface['descr']}({$interface['uuid']}), skipping now", LOG_INFO);
+                        unset($devices[$loaded]);
+                    }
                 }
             }
-            unset($interfaces[$if]);
         }
-    }
-
-    /* resolve parent devices of unconfigured devices */
-    foreach (array_keys($devices) as $device) {
-        foreach (interface_parent_devices($device) as $parent) {
-            if (!empty($devices[$parent])) {
-                log_msg("Device $parent required by $device, configuring late");
-                call_user_func_array($devices[$parent], [$parent]);
-                unset($devices[$parent]);
-            }
-        }
-    }
-
-    /* last but not least start all unconfigured devices */
-    foreach (array_keys($devices) as $device) {
-        log_msg("Device $device is not assigned, configuring late");
-        call_user_func_array($devices[$device], [$device]);
     }
 
     interfaces_pfsync_configure();
@@ -976,19 +990,18 @@ function interface_ppps_capable($ifcfg, $ppps)
 
 function interface_ppps_hardware($device)
 {
-    $devices = [$device];
+    $devices = [];
 
-    foreach (config_read_array('ppps', 'ppp', false) as $ppp) {
-        if ($device == $ppp['if']) {
-            $devices = [];
-            foreach (explode(',', $ppp['ports']) as $port) {
-                /*
-                 * XXX We only have get_real_interface() here because
-                 * PPP may be assigned to an assigned interface!  :(
-                 */
-                $devices[] = get_real_interface($port);
+    /* avoid returning a /dev parent by excluding 'ppp' prefix */
+    if (str_starts_with($device, 'pppoe') || str_starts_with($device, 'pptp') || str_starts_with($device, 'l2tp')) {
+        foreach (config_read_array('ppps', 'ppp', false) as $ppp) {
+            if ($device == $ppp['if']) {
+                foreach (explode(',', $ppp['ports']) as $port) {
+                    /* XXX PPP stores ports as configured interfaces or devices */
+                    $devices[] = get_real_interface($port);
+                }
+                break;
             }
-            break;
         }
     }
 
@@ -1375,32 +1388,46 @@ function interfaces_pfsync_configure()
     }
 
     if (!empty($syncdev)) {
+        $pfsync = legacy_interface_details('pfsync0');
+        $want = [
+            'syncdev' => $syncdev,
+            'syncpeer' => '',
+            'defer' => !empty($config['hasync']['pfsyncdefer']) ? 'on' : 'off'
+        ];
+
         $ifcfrmt = ['/sbin/ifconfig pfsync0 syncdev %s'];
         $ifcargs = [$syncdev];
 
         if (!empty($config['hasync']['pfsyncpeerip']) && is_ipaddrv4($config['hasync']['pfsyncpeerip'])) {
             $ifcfrmt[] = 'syncpeer %s';
             $ifcargs[] = $config['hasync']['pfsyncpeerip'];
+            $want['syncpeer'] = $config['hasync']['pfsyncpeerip'];
         } else {
             $ifcfrmt[] = '-syncpeer';
         }
         if (!empty($config['hasync']['pfsyncversion'])) {
             $ifcfrmt[] = 'version %s';
             $ifcargs[] = $config['hasync']['pfsyncversion'];
+            $want['version'] = $config['hasync']['pfsyncversion'];
         }
 
         $ifcfrmt[] = !empty($config['hasync']['pfsyncdefer']) ? 'defer' : '-defer';
         $ifcfrmt[] = 'up';
 
-        mwexecf($ifcfrmt, $ifcargs);
+        /* Reapplying unchanged sync settings triggers an unnecessary bulk update. */
+        if (array_diff_assoc($want, $pfsync['pfsync'] ?? [])) {
+            mwexecf($ifcfrmt, $ifcargs);
+        }
 
         /*
          * Fix presumed replication issue when outgoing MTU
          * is smaller than what is set in pfsync0, also see
          * https://github.com/opnsense/core/commit/15acbad935
+         *
+         * Issuing an MTU change does not initiate a pfsync bulk.
          */
         $intf_stats = legacy_interface_details($syncdev);
-        if (!empty($intf_stats['mtu'])) {
+        if (!empty($intf_stats['mtu']) && $intf_stats['mtu'] != ($pfsync['mtu'] ?? null)) {
             mwexecf('/sbin/ifconfig pfsync0 mtu %s', [$intf_stats['mtu']]);
         }
     } else {
@@ -2125,8 +2152,6 @@ EOD;
 
     /* execute hostapd and wpa_supplicant if required in shell */
     mwexecf('/bin/sh %s', "/tmp/{$device}_setup.sh");
-
-    return 0;
 }
 
 function interfaces_wlan_reset($device)
@@ -2210,7 +2235,7 @@ function interface_configure_mtu($device, $mtu, $ifconfig_details)
     }
 }
 
-function interface_configure($verbose = false, $interface = 'wan', $reload = false, $linkup = false, $batch = false)
+function interface_configure($verbose = false, $interface = 'wan', $reload = false, $linkup = false, $batch = false, $all_devices = null)
 {
     $wancfg = config_read_array('interfaces', $interface, false);
     $loaded = [];
@@ -2222,13 +2247,15 @@ function interface_configure($verbose = false, $interface = 'wan', $reload = fal
     $wandescr = !empty($wancfg['descr']) ? $wancfg['descr'] : strtoupper($interface);
     $ifdescr = sprintf('%s (%s)', $wandescr, $interface);
 
-    $device = $wancfg['if'];
+    $device = $realhwif = $wancfg['if'];
     $realifv6 = get_real_interface($interface, 'inet6');
 
-    $all_devices = plugins_devices();
+    $all_devices ??= plugins_devices();
 
-    /* get the correct hardware interface if PPP is involved or return the one we have */
-    $realhwif = interface_ppps_hardware($device)[0]; /* XXX support all MLPPP devices */
+    $ppps_hardware = interface_ppps_hardware($device);
+    if (count($ppps_hardware)) {
+        $realhwif = $ppps_hardware[0]; /* XXX support all MLPPP devices */
+    }
 
     if ($reload) {
         foreach ($all_devices as $one_device) {
@@ -2244,15 +2271,10 @@ function interface_configure($verbose = false, $interface = 'wan', $reload = fal
     }
 
     $ifconfig_details = legacy_interfaces_details();
-    if (
-        (strpos($realhwif, '/') === false && empty($ifconfig_details[$realhwif])) ||
-        (strpos($realhwif, '/') === 0 && !file_exists($realhwif))
-    ) {
+    if ($device != $realhwif && empty($ifconfig_details[$realhwif])) {
         log_msg(sprintf('Unable to configure nonexistent interface %s (%s)', $interface, $realhwif), LOG_ERR);
         return $loaded;
     }
-
-    /* XXX mpd5 $realhwif may be a device node path */
 
     service_log(sprintf('Configuring %s interface...', $wandescr), $verbose);
 
@@ -2363,10 +2385,10 @@ function interface_configure($verbose = false, $interface = 'wan', $reload = fal
         mwexecf('/sbin/ifconfig %s %spromisc', [$realhwif, empty($wancfg['promisc']) ? '-' : '']);
     }
 
-    /* apply interface hardware settings (tso, lro, ..) */
+    /* apply interface hardware settings (TSO, LRO, ..) */
     _interfaces_hardware($realhwif, $ifconfig_details);
 
-    if (!empty($wancfg['mtu']) && strpos($realhwif, '/') === false) {
+    if (!empty($wancfg['mtu'])) {
         interface_configure_mtu($realhwif, $wancfg['mtu'], $ifconfig_details);
     }
 
@@ -2387,19 +2409,17 @@ function interface_configure($verbose = false, $interface = 'wan', $reload = fal
      * Unconditional actions on interface include:
      *
      * 1. Disable accepting router advertisements (SLAAC) on main device
-     * 2. Enable duplicate address detection (DAD) on main device
-     * 3. Set interface description to get more useful ifconfig output
-     * 4. Set "up" flag for UP/RUNNING requirement, adding an address
+     * 2. Set interface description to get more useful ifconfig output
+     * 3. Set "up" flag for UP/RUNNING requirement, adding an address
      *    already does that so at this point try to be more consistent.
      */
-    /* we do not set "ifdisabled" to avoid clobbering assigned tunnel devices */
-    mwexecf('/sbin/ifconfig %s inet6 -accept_rtadv -no_dad description %s up', [$device, $ifdescr]);
+    mwexecf('/sbin/ifconfig %s inet6 -accept_rtadv description %s up', [$device, $ifdescr]);
 
     switch (is_ipv6_allowed() ? ($wancfg['ipaddrv6'] ?? 'none') : 'none') {
         case 'slaac':
         case 'dhcp6':
             /* setting this here is mandatory in conjunction with ppp-ipv6.php, see #10828 */
-            mwexecf('/sbin/ifconfig %s inet6 accept_rtadv -ifdisabled up', $device);
+            mwexecf('/sbin/ifconfig %s inet6 accept_rtadv -no_dad -ifdisabled up', $device);
 
             if (!interface_ppps_bound($interface)) {
                 interface_dhcpv6_prepare($interface, $wancfg);
@@ -2407,19 +2427,22 @@ function interface_configure($verbose = false, $interface = 'wan', $reload = fal
             }
             break;
         case 'linklocal':
-            mwexecf('/sbin/ifconfig %s inet6 -accept_rtadv -ifdisabled up', $device);
+            mwexecf('/sbin/ifconfig %s inet6 -accept_rtadv -no_dad -ifdisabled up', $device);
             break;
         case '6rd':
             interface_6rd_configure($interface, $wancfg, $reload || $linkup);
-            mwexecf('/sbin/ifconfig %s inet6 description %s up', [$realifv6, $ifdescr]);
+            mwexecf('/sbin/ifconfig %s inet6 -no_dad description %s up', [$realifv6, $ifdescr]);
             break;
         case '6to4':
             interface_6to4_configure($interface, $wancfg, $reload || $linkup);
-            mwexecf('/sbin/ifconfig %s inet6 description %s up', [$realifv6, $ifdescr]);
+            mwexecf('/sbin/ifconfig %s inet6 -no_dad description %s up', [$realifv6, $ifdescr]);
             break;
         case 'idassoc6':
         case 'track6':
             interface_track6_configure($interface, $wancfg, $reload || $linkup);
+            break;
+        case 'none':
+            /* no extra changes: "no_dad" and "ifdisabled" is not touched esp. relevant for tunnels */
             break;
         default:
             if (!interface_ppps_bound($interface)) {
@@ -2436,13 +2459,12 @@ function interface_configure($verbose = false, $interface = 'wan', $reload = fal
 
     service_log("done.\n", $verbose);
 
-    if ($reload) {
+    if ($reload && !$batch) {
         system_routing_configure($verbose, $interface);
         plugins_configure('ipsec', $verbose, [$interface]);
         plugins_configure('dhcp', $verbose);
         plugins_configure('dns', $verbose);
-        /* XXX not ideal but avoids "errors" in the log */
-        plugins_configure('newwanip:rfc2136', $verbose, [[$interface]]);
+        plugins_configure('updateip', $verbose, [[$interface]]);
     }
 
     /* XXX device dependency plugin hook */
@@ -2468,7 +2490,7 @@ function interface_track6_configure($interface, $lancfg, $reload = false)
         return;
     }
 
-    mwexecf('/sbin/ifconfig %s inet6 %sifdisabled', [$lancfg['if'], isset($lancfg['enable']) ? '-' : '']);
+    mwexecf('/sbin/ifconfig %s inet6 %sifdisabled -no_dad', [$lancfg['if'], isset($lancfg['enable']) ? '-' : '']);
 
     switch ($wancfg['ipaddrv6']) {
         case '6to4':
@@ -2921,6 +2943,10 @@ function DHCP6_Config_File_Basic($interface, $wancfg, $wanif, $default_id)
 
         $dhcp6cconf .= "interface {$wanif} {\n";
 
+        if (!empty($wancfg['dhcp6-information-only'])) {
+            $dhcp6cconf .= "  information-only;\n";
+        }
+
         if (!isset($wancfg['dhcp6prefixonly'])) {
             /* request non-temporary address */
             $dhcp6cconf .= "  send ia-na {$default_id};\n";
@@ -2940,6 +2966,17 @@ function DHCP6_Config_File_Basic($interface, $wancfg, $wanif, $default_id)
         if (empty($wancfg['dhcp6_norequest_dns'])) {
             $dhcp6cconf .= "  request domain-name-servers;\n";
             $dhcp6cconf .= "  request domain-name;\n";
+        }
+
+        if (!empty($wancfg['dhcp6_send_options'])) {
+            foreach (explode("\n", $wancfg['dhcp6_send_options']) as $line) {
+                $dhcp6cconf .= sprintf("  send %s;\n", $line);
+            }
+        }
+        if (!empty($wancfg['dhcp6_request_options'])) {
+            foreach (explode("\n", $wancfg['dhcp6_request_options']) as $line) {
+                $dhcp6cconf .= sprintf("  request %s;\n", $line);
+            }
         }
 
         $dhcp6cconf .= "  script \"/usr/local/opnsense/scripts/interfaces/dhcp6c_script.sh\";\n";
@@ -2983,7 +3020,7 @@ function DHCP6_Config_File_Advanced($interface, $wancfg, $wanif, $default_id)
     }
 
     $information_only = "";
-    if ($wancfg['adv_dhcp6_interface_statement_information_only_enable'] != '') {
+    if (!empty($wancfg['adv_dhcp6_interface_statement_information_only_enable'])) {
         $information_only = "  information-only;\n";
     }
 
@@ -3227,8 +3264,16 @@ function interface_dhcp_configure($interface = 'wan')
     $conf .= interfaces_dhcp_safe('  send host-name "%s";', $wancfg['dhcphostname'] ?? '', !empty($wancfg['dhcphostname']));
     $conf .= interfaces_dhcp_safe('  script "%s";', '/usr/local/opnsense/scripts/interfaces/dhclient-script');
     $conf .= interfaces_dhcp_safe('  supersede interface-mtu %s;', 0, empty($wancfg['dhcphonourmtu']));
-    $conf .= interfaces_dhcp_safe('  reject %s;', $wancfg['dhcprejectfrom'], !empty($wancfg['dhcprejectfrom']));
+    $conf .= interfaces_dhcp_safe('  reject %s;', $wancfg['dhcprejectfrom'] ?? '', !empty($wancfg['dhcprejectfrom']));
     $conf .= interfaces_dhcp_safe('  vlan-pcp %s;', $wancfg['dhcpvlanprio'] ?? '', isset($wancfg['dhcpvlanprio']));
+    foreach (['dhcp_send_options' => 'send' , 'dhcp_request_options' => 'request'] as $prop => $tag) {
+        if (!empty($wancfg[$prop])) {
+            foreach (explode("\n", $wancfg[$prop]) as $line) {
+                $option = interfaces_dhcp_split($line)[0]; /* only one per line */
+                $conf .= interfaces_dhcp_safe(sprintf('  %s %s;', $tag, implode(' ', $option['frmt'])), $option['args']);
+            }
+        }
+    }
     $conf .= interfaces_dhcp_safe('}');
 
     // DHCP Config File Advanced
@@ -3301,8 +3346,10 @@ function DHCP_Config_File_Advanced($interface, $wancfg, $wanif)
          * 'append' only but has been abused since forever, e.g.
          * https://github.com/opnsense/core/issues/3085 so for now
          * limit this to 'media' keyword causing special concern.
+         *
+         * Additional note: dhclient parses keywords case-insensitive.
          */
-        $conf .= interfaces_dhcp_safe(sprintf('  %s;', implode(' ', $option['frmt'])), $option['args'], !in_array('media', $option['args']));
+        $conf .= interfaces_dhcp_safe(sprintf('  %s;', implode(' ', $option['frmt'])), $option['args'], !in_array('media', array_map('strtolower', $option['args'])));
     }
     $conf .= interfaces_dhcp_safe('  # standard settings');
     $conf .= interfaces_dhcp_safe('  send host-name "%s";', $wancfg['dhcphostname'], !empty($wancfg['dhcphostname']));
@@ -3476,17 +3523,8 @@ function interface_parent_devices($device)
             }
         }
     } else {
-        foreach (config_read_array('ppps', 'ppp', false) as $ppp) {
-            if ($device == $ppp['if']) {
-                foreach (explode(',', $ppp['ports']) as $port) {
-                    /*
-                     * XXX We only have get_real_interface() here because
-                     * PPP may be assigned to an assigned interface!  :(
-                     */
-                    $parents[] = get_real_interface($port);
-                }
-                break;
-            }
+        foreach (interface_ppps_hardware($device) as $parent) {
+            $parents[] = $parent;
         }
     }
 
